@@ -19,7 +19,7 @@
   "vars": {
     "APP_VERSION": "0.1.0",
     // MCP / OAuth / API-key endpoints are disabled unless this is "true".
-    "ENABLE_MCP_OAUTH": "false",
+    "ENABLE_MCP_OAUTH": "true",
     // Drive: largest single file in MB (chunked uploads; downloads are streamed). Keep <= 100.
     "DRIVE_MAX_FILE_MB": "50",
     // Built-in note backups into /筆記備份/ in the drive: how many snapshots to keep.
@@ -38,7 +38,7 @@
       "binding": "DB",
       "database_name": "inkvault-db",
       // TODO(deploy): replace with the real id — `npx wrangler d1 create inkvault-db`
-      "database_id": "00000000-0000-0000-0000-000000000001",
+      "database_id": "89865070-e7cc-4ec1-af1a-499cac9f8446",
       "migrations_dir": "migrations"
     },
     {
@@ -46,7 +46,7 @@
       "binding": "DRIVE_DB",
       "database_name": "inkvault-drive",
       // TODO(deploy): replace with the real id — `npx wrangler d1 create inkvault-drive`
-      "database_id": "00000000-0000-0000-0000-000000000002",
+      "database_id": "5f7047a2-0ee1-4dd5-a315-04d5b005c01c",
       "migrations_dir": "drive-migrations"
     }
   ],
@@ -72,11 +72,6 @@
   "migrations": [
     { "tag": "v1", "new_sqlite_classes": ["SyncHub", "CredentialVault"] }
   ],
-
-  "triggers": {
-    // "* * * * *" = to-do reminders (worker/reminders.ts CRON_REMINDERS); the others = cleanup + backups.
-    "crons": ["17 3 * * *", "17 4 * * 0", "* * * * *"]
-  },
 
   "observability": {
     "enabled": true
