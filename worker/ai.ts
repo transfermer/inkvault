@@ -1,13 +1,99 @@
 /**
- * Workers AI embedding + hybrid search.
+ * Embeddings + hybrid search.
  *
- * Uses @cf/baai/bge-m3 (1024-dim, multilingual incl. 正體中文 (zh-TW)).
+ * Default: Workers AI `@cf/google/embeddinggemma-300m` (Google, multilingual incl. 正體中文 (zh-TW)).
  * Free tier: 10,000 neurons/day.
+ *
+ * Configurable with env vars (all optional):
+ *   EMBEDDING_PROVIDER   "workers-ai" (default) | "openai" (any OpenAI-compatible /embeddings API)
+ *   EMBEDDING_MODEL      model id; default "@cf/google/embeddinggemma-300m" for workers-ai,
+ *                        "text-embedding-3-small" for openai
+ *   EMBEDDING_BASE_URL   openai only; default "https://api.openai.com/v1"
+ *   EMBEDDING_API_KEY    openai only; SECRET — `npx wrangler secret put EMBEDDING_API_KEY`
+ *   EMBEDDING_DIMENSIONS openai only; optional output dimensions (models that support it)
+ *
+ * The external provider is OFF unless EMBEDDING_PROVIDER="openai" AND EMBEDDING_API_KEY is set.
+ * Each stored vector records the model it came from; semantic search only compares vectors from the
+ * active model, so after switching model re-embed with POST /api/search/reindex.
  */
 
 import { keywordSearch } from "./fts";
 
-export const EMBEDDING_MODEL = "@cf/baai/bge-m3";
+export const DEFAULT_WORKERS_AI_MODEL = "@cf/google/embeddinggemma-300m";
+export const DEFAULT_OPENAI_MODEL = "text-embedding-3-small";
+/** @deprecated kept for compatibility; use embeddingModelId(env). */
+export const EMBEDDING_MODEL = DEFAULT_WORKERS_AI_MODEL;
+
+interface EmbeddingEnv {
+  AI?: Ai;
+  EMBEDDING_PROVIDER?: string;
+  EMBEDDING_MODEL?: string;
+  EMBEDDING_BASE_URL?: string;
+  EMBEDDING_API_KEY?: string;
+  EMBEDDING_DIMENSIONS?: string;
+}
+
+const clean = (v: unknown): string | undefined =>
+  typeof v === "string" && v.trim() ? v.trim() : undefined;
+
+export type EmbeddingProvider = "workers-ai" | "openai";
+
+/** The provider actually in use (the external one only when fully configured). */
+export function embeddingProvider(env: Env): EmbeddingProvider | null {
+  const e = env as unknown as EmbeddingEnv;
+  const p = (clean(e.EMBEDDING_PROVIDER) ?? "workers-ai").toLowerCase();
+  if ((p === "openai" || p === "openai-compatible" || p === "custom") && clean(e.EMBEDDING_API_KEY)) return "openai";
+  if (p !== "workers-ai" && p !== "workers_ai" && p !== "cloudflare") {
+    console.warn(`[ai] EMBEDDING_PROVIDER="${p}" not usable (unknown or EMBEDDING_API_KEY missing); using Workers AI`);
+  }
+  return e.AI ? "workers-ai" : null;
+}
+
+/** True when some embedding provider is available. */
+export function embeddingAvailable(env: Env): boolean {
+  return embeddingProvider(env) !== null;
+}
+
+/** The model id stored alongside each vector (e.g. "@cf/google/embeddinggemma-300m" or "openai:text-embedding-3-small"). */
+export function embeddingModelId(env: Env): string {
+  const e = env as unknown as EmbeddingEnv;
+  const provider = embeddingProvider(env);
+  if (provider === "openai") {
+    const model = clean(e.EMBEDDING_MODEL) ?? DEFAULT_OPENAI_MODEL;
+    const dims = clean(e.EMBEDDING_DIMENSIONS);
+    return `openai:${model}${dims ? `@${dims}` : ""}`;
+  }
+  const m = clean(e.EMBEDDING_MODEL);
+  // Only accept a Workers AI model id here (an external model name would make AI.run fail).
+  return m && m.startsWith("@cf/") ? m : DEFAULT_WORKERS_AI_MODEL;
+}
+
+function pickVector(raw: unknown): number[] | null {
+  if (!Array.isArray(raw)) return null;
+  if (Array.isArray(raw[0])) return raw[0] as number[];
+  if (typeof raw[0] === "number") return raw as number[];
+  return null;
+}
+
+async function openAiEmbedding(env: Env, text: string): Promise<number[] | null> {
+  const e = env as unknown as EmbeddingEnv;
+  const base = (clean(e.EMBEDDING_BASE_URL) ?? "https://api.openai.com/v1").replace(/\/+$/, "");
+  const model = clean(e.EMBEDDING_MODEL) ?? DEFAULT_OPENAI_MODEL;
+  const dims = Number(clean(e.EMBEDDING_DIMENSIONS));
+  const body: Record<string, unknown> = { model, input: text };
+  if (Number.isFinite(dims) && dims > 0) body.dimensions = Math.floor(dims);
+  const res = await fetch(`${base}/embeddings`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${clean(e.EMBEDDING_API_KEY)}` },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    console.error("[ai] External embedding HTTP", res.status, (await res.text().catch(() => "")).slice(0, 200));
+    return null;
+  }
+  const json = (await res.json().catch(() => null)) as any;
+  return pickVector(json?.data?.[0]?.embedding ?? json?.data ?? json?.embedding);
+}
 
 export interface SearchResult {
   id: string;
@@ -18,31 +104,25 @@ export interface SearchResult {
 }
 
 /**
- * Generate embedding for text using Workers AI.
- * Returns null if AI binding is not available or fails.
+ * Generate an embedding with the configured provider (Workers AI by default).
+ * Returns null if no provider is available or the call fails.
  */
 export async function generateEmbedding(env: Env, text: string): Promise<number[] | null> {
-  if (!env.AI) {
-    return null;
-  }
+  const provider = embeddingProvider(env);
+  if (!provider) return null;
 
   try {
     // Truncate to stay within model context limits.
-    const truncated = text.slice(0, 4000);
-    const response = await env.AI.run(EMBEDDING_MODEL, { text: truncated });
-
-    // Workers AI returns { data: number[][] } (batch) — take the first vector.
-    const raw = (response as any)?.data;
-    let vector: number[] | null = null;
-    if (Array.isArray(raw)) {
-      if (Array.isArray(raw[0])) vector = raw[0] as number[];
-      else if (typeof raw[0] === "number") vector = raw as number[];
+    const truncated = text.slice(0, 4000) || " ";
+    let vector: number[] | null;
+    if (provider === "openai") {
+      vector = await openAiEmbedding(env, truncated);
+    } else {
+      const response = await (env as unknown as EmbeddingEnv).AI!.run(embeddingModelId(env) as any, { text: truncated } as any);
+      vector = pickVector((response as any)?.data);
+      if (!vector) console.error("[ai] Unexpected embedding shape:", JSON.stringify(response).slice(0, 200));
     }
-    if (!vector || vector.length === 0) {
-      console.error("[ai] Unexpected embedding shape:", JSON.stringify(response).slice(0, 200));
-      return null;
-    }
-    return vector;
+    return vector && vector.length > 0 ? vector : null;
   } catch (err) {
     console.error("[ai] Embedding generation failed:", err);
     return null;
@@ -113,15 +193,17 @@ export function cosineSimilarity(a: number[], b: number[]): number {
 export async function getAccountEmbeddings(
   db: D1Database,
   accountId: string,
+  model?: string,
 ): Promise<Array<{ note_id: string; vector: number[] }>> {
   const { results } = await db
     .prepare(
       `SELECT ne.note_id, ne.vector
          FROM note_embeddings ne
          JOIN notes n ON n.id = ne.note_id
-        WHERE n.account_id = ?1 AND n.deleted_at IS NULL`,
+        WHERE n.account_id = ?1 AND n.deleted_at IS NULL
+          AND (?2 IS NULL OR ne.model = ?2)`,
     )
-    .bind(accountId)
+    .bind(accountId, model ?? null)
     .all<{ note_id: string; vector: string }>();
 
   return (results ?? [])
@@ -143,8 +225,9 @@ export async function semanticSearch(
   queryEmbedding: number[],
   accountId: string,
   limit: number,
+  model?: string,
 ): Promise<SearchResult[]> {
-  const embeddings = await getAccountEmbeddings(db, accountId);
+  const embeddings = await getAccountEmbeddings(db, accountId, model);
 
   // Compute cosine similarity for each note.
   const scored = embeddings
@@ -205,10 +288,10 @@ export async function hybridSearch(
 
   // Get semantic results (if AI available).
   let semanticResults: SearchResult[] = [];
-  if (env.AI) {
+  if (embeddingAvailable(env)) {
     const queryEmbedding = await generateEmbedding(env, query);
     if (queryEmbedding) {
-      semanticResults = await semanticSearch(db, queryEmbedding, accountId, limit);
+      semanticResults = await semanticSearch(db, queryEmbedding, accountId, limit, embeddingModelId(env));
       // Apply RRF scoring.
       semanticResults = semanticResults.map((r, i) => ({
         ...r,

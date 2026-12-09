@@ -214,3 +214,25 @@ Inkvault is a private Markdown notepad **plus** a cloud drive in one Cloudflare 
 
 ## License
 MIT — see [LICENSE](LICENSE). Based on notetion © 2026 transfermer; drive/WebDAV code ported from d1-driver by heartnathan.
+
+
+## 語意搜尋的嵌入模型 / Embedding model
+
+預設使用 Workers AI `@cf/google/embeddinggemma-300m`（Google，多語言，支援正體中文），不需任何設定。
+
+可改用任何 OpenAI 相容的 `/embeddings` API（OpenAI、OpenRouter、Mistral、Jina…）。**預設不啟用**，須同時設定：
+
+| 變數 | 說明 |
+|---|---|
+| `EMBEDDING_PROVIDER` | `workers-ai`（預設）或 `openai` |
+| `EMBEDDING_API_KEY` | 外部供應商的 API key（secret：`npx wrangler secret put EMBEDDING_API_KEY`） |
+| `EMBEDDING_BASE_URL` | 選填，預設 `https://api.openai.com/v1` |
+| `EMBEDDING_MODEL` | 選填；workers-ai 預設 `@cf/google/embeddinggemma-300m`，openai 預設 `text-embedding-3-small` |
+| `EMBEDDING_DIMENSIONS` | 選填，輸出維度（模型支援時） |
+
+非 secret 的變數可在 Cloudflare 後台設定（Workers → inkvault → Settings → Variables），或寫進 `wrangler.jsonc` 的 `vars`。注意：`wrangler deploy` 會以 `wrangler.jsonc` 覆蓋後台的純文字變數。
+
+每個向量會記錄產生它的模型，搜尋只比對目前模型的向量。換模型後請重建索引：
+
+- `GET /api/search/embeddings`：目前的供應商、模型與已索引筆記數
+- `POST /api/search/reindex`：補齊缺少或模型不同的向量（有 Queue 時全部排入佇列；否則每次 25 篇，重複呼叫直到 `remaining` 為 0）

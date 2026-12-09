@@ -24,6 +24,14 @@
     "DRIVE_MAX_FILE_MB": "50",
     // Built-in note backups into /筆記備份/ in the drive: how many snapshots to keep.
     "DRIVE_BACKUP_KEEP": "30"
+    // Semantic search embeddings. Default: Workers AI "@cf/google/embeddinggemma-300m" (multilingual, zh-TW ok).
+    // "workers-ai" (default) | "openai" = any OpenAI-compatible /embeddings API (also needs the secret
+    // EMBEDDING_API_KEY: `npx wrangler secret put EMBEDDING_API_KEY`). The external provider stays off
+    // unless both are set. After changing provider/model, POST /api/search/reindex to re-embed notes.
+    // "EMBEDDING_PROVIDER": "workers-ai",                     // or "openai"
+    // "EMBEDDING_MODEL": "@cf/google/embeddinggemma-300m",   // or e.g. "text-embedding-3-small" for openai
+    // "EMBEDDING_BASE_URL": "https://api.openai.com/v1",      // openai only (OpenRouter, Mistral, Jina, …)
+    // "EMBEDDING_DIMENSIONS": "1024",                          // openai only, optional
     // Chat bots (optional, all secrets — set with `npx wrangler secret put <NAME>`):
     //   TELEGRAM_BOT_TOKEN, TELEGRAM_WEBHOOK_SECRET          → Telegram bot + reminders
     //   SLACK_SIGNING_SECRET (+ SLACK_BOT_TOKEN)             → Slack "/inkvault" command + reminders
