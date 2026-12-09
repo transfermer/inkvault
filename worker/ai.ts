@@ -5,14 +5,17 @@
  * Free tier: 10,000 neurons/day.
  *
  * Configurable with env vars (all optional):
- *   EMBEDDING_PROVIDER   "workers-ai" (default) | "openai" (any OpenAI-compatible /embeddings API)
- *   EMBEDDING_MODEL      model id; default "@cf/google/embeddinggemma-300m" for workers-ai,
- *                        "text-embedding-3-small" for openai
- *   EMBEDDING_BASE_URL   openai only; default "https://api.openai.com/v1"
- *   EMBEDDING_API_KEY    openai only; SECRET — `npx wrangler secret put EMBEDDING_API_KEY`
- *   EMBEDDING_DIMENSIONS openai only; optional output dimensions (models that support it)
+ *   EMBEDDING_PROVIDER   "workers-ai" (default) | "custom"
+ *   EMBEDDING_MODEL      workers-ai: any `@cf/...` text-embedding model (default embeddinggemma-300m)
+ *                        custom: the provider's model id (required)
+ *   EMBEDDING_BASE_URL   custom only (required): base URL of the provider's /embeddings endpoint,
+ *                        e.g. https://api.mistral.ai/v1 — the request goes to `${EMBEDDING_BASE_URL}/embeddings`
+ *   EMBEDDING_API_KEY    custom only (required); SECRET — `npx wrangler secret put EMBEDDING_API_KEY`
+ *   EMBEDDING_DIMENSIONS custom only, optional output dimensions (models that support it)
  *
- * The external provider is OFF unless EMBEDDING_PROVIDER="openai" AND EMBEDDING_API_KEY is set.
+ * The custom provider is OFF unless EMBEDDING_PROVIDER="custom" and BASE_URL, MODEL and API_KEY are set;
+ * nothing about the provider is hard-coded (it only has to speak the common `/embeddings` request format:
+ * POST { model, input } → { data: [{ embedding: [...] }] }).
  * Each stored vector records the model it came from; semantic search only compares vectors from the
  * active model, so after switching model re-embed with POST /api/search/reindex.
  */
@@ -20,7 +23,6 @@
 import { keywordSearch } from "./fts";
 
 export const DEFAULT_WORKERS_AI_MODEL = "@cf/google/embeddinggemma-300m";
-export const DEFAULT_OPENAI_MODEL = "text-embedding-3-small";
 /** @deprecated kept for compatibility; use embeddingModelId(env). */
 export const EMBEDDING_MODEL = DEFAULT_WORKERS_AI_MODEL;
 
@@ -36,15 +38,25 @@ interface EmbeddingEnv {
 const clean = (v: unknown): string | undefined =>
   typeof v === "string" && v.trim() ? v.trim() : undefined;
 
-export type EmbeddingProvider = "workers-ai" | "openai";
+export type EmbeddingProvider = "workers-ai" | "custom";
 
-/** The provider actually in use (the external one only when fully configured). */
+function customConfig(env: Env): { baseUrl: string; model: string; apiKey: string; dims?: number } | null {
+  const e = env as unknown as EmbeddingEnv;
+  const baseUrl = clean(e.EMBEDDING_BASE_URL)?.replace(/\/+$/, "").replace(/\/embeddings$/, "");
+  const model = clean(e.EMBEDDING_MODEL);
+  const apiKey = clean(e.EMBEDDING_API_KEY);
+  if (!baseUrl || !model || !apiKey) return null;
+  const d = Number(clean(e.EMBEDDING_DIMENSIONS));
+  return { baseUrl, model, apiKey, dims: Number.isFinite(d) && d > 0 ? Math.floor(d) : undefined };
+}
+
+/** The provider actually in use (the custom one only when fully configured). */
 export function embeddingProvider(env: Env): EmbeddingProvider | null {
   const e = env as unknown as EmbeddingEnv;
   const p = (clean(e.EMBEDDING_PROVIDER) ?? "workers-ai").toLowerCase();
-  if ((p === "openai" || p === "openai-compatible" || p === "custom") && clean(e.EMBEDDING_API_KEY)) return "openai";
-  if (p !== "workers-ai" && p !== "workers_ai" && p !== "cloudflare") {
-    console.warn(`[ai] EMBEDDING_PROVIDER="${p}" not usable (unknown or EMBEDDING_API_KEY missing); using Workers AI`);
+  if (p === "custom") {
+    if (customConfig(env)) return "custom";
+    console.warn("[ai] EMBEDDING_PROVIDER=custom needs EMBEDDING_BASE_URL, EMBEDDING_MODEL and EMBEDDING_API_KEY; using Workers AI");
   }
   return e.AI ? "workers-ai" : null;
 }
@@ -54,17 +66,16 @@ export function embeddingAvailable(env: Env): boolean {
   return embeddingProvider(env) !== null;
 }
 
-/** The model id stored alongside each vector (e.g. "@cf/google/embeddinggemma-300m" or "openai:text-embedding-3-small"). */
+/** The model id stored alongside each vector (e.g. "@cf/google/embeddinggemma-300m" or "custom:api.example.com/model@512"). */
 export function embeddingModelId(env: Env): string {
-  const e = env as unknown as EmbeddingEnv;
-  const provider = embeddingProvider(env);
-  if (provider === "openai") {
-    const model = clean(e.EMBEDDING_MODEL) ?? DEFAULT_OPENAI_MODEL;
-    const dims = clean(e.EMBEDDING_DIMENSIONS);
-    return `openai:${model}${dims ? `@${dims}` : ""}`;
+  if (embeddingProvider(env) === "custom") {
+    const c = customConfig(env)!;
+    let host = c.baseUrl;
+    try { host = new URL(c.baseUrl).host; } catch { /* keep raw */ }
+    return `custom:${host}/${c.model}${c.dims ? `@${c.dims}` : ""}`;
   }
-  const m = clean(e.EMBEDDING_MODEL);
-  // Only accept a Workers AI model id here (an external model name would make AI.run fail).
+  const m = clean((env as unknown as EmbeddingEnv).EMBEDDING_MODEL);
+  // Only accept a Workers AI model id here (a custom provider's model name would make AI.run fail).
   return m && m.startsWith("@cf/") ? m : DEFAULT_WORKERS_AI_MODEL;
 }
 
@@ -75,20 +86,18 @@ function pickVector(raw: unknown): number[] | null {
   return null;
 }
 
-async function openAiEmbedding(env: Env, text: string): Promise<number[] | null> {
-  const e = env as unknown as EmbeddingEnv;
-  const base = (clean(e.EMBEDDING_BASE_URL) ?? "https://api.openai.com/v1").replace(/\/+$/, "");
-  const model = clean(e.EMBEDDING_MODEL) ?? DEFAULT_OPENAI_MODEL;
-  const dims = Number(clean(e.EMBEDDING_DIMENSIONS));
-  const body: Record<string, unknown> = { model, input: text };
-  if (Number.isFinite(dims) && dims > 0) body.dimensions = Math.floor(dims);
-  const res = await fetch(`${base}/embeddings`, {
+async function customEmbedding(env: Env, text: string): Promise<number[] | null> {
+  const c = customConfig(env);
+  if (!c) return null;
+  const body: Record<string, unknown> = { model: c.model, input: text };
+  if (c.dims) body.dimensions = c.dims;
+  const res = await fetch(`${c.baseUrl}/embeddings`, {
     method: "POST",
-    headers: { "content-type": "application/json", authorization: `Bearer ${clean(e.EMBEDDING_API_KEY)}` },
+    headers: { "content-type": "application/json", authorization: `Bearer ${c.apiKey}` },
     body: JSON.stringify(body),
   });
   if (!res.ok) {
-    console.error("[ai] External embedding HTTP", res.status, (await res.text().catch(() => "")).slice(0, 200));
+    console.error("[ai] Custom embedding HTTP", res.status, (await res.text().catch(() => "")).slice(0, 200));
     return null;
   }
   const json = (await res.json().catch(() => null)) as any;
@@ -115,8 +124,8 @@ export async function generateEmbedding(env: Env, text: string): Promise<number[
     // Truncate to stay within model context limits.
     const truncated = text.slice(0, 4000) || " ";
     let vector: number[] | null;
-    if (provider === "openai") {
-      vector = await openAiEmbedding(env, truncated);
+    if (provider === "custom") {
+      vector = await customEmbedding(env, truncated);
     } else {
       const response = await (env as unknown as EmbeddingEnv).AI!.run(embeddingModelId(env) as any, { text: truncated } as any);
       vector = pickVector((response as any)?.data);
